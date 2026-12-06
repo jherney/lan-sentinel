@@ -1,0 +1,25 @@
+[Unit]
+Description=LAN Sentinel Network Monitor
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=jherney
+WorkingDirectory=/home/jherney/lan-sentinel
+ExecStart=/home/jherney/lan-sentinel/.venv/bin/python /home/jherney/lan-sentinel/web/app.py
+Restart=on-failure
+RestartSec=5
+StandardOutput=journal
+StandardError=journal
+
+# Security hardening
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectSystem=strict
+ProtectHome=read-only
+ReadWritePaths=/home/jherney/lan-sentinel/data
+CapabilityBoundingSet=CAP_NET_RAW CAP_NET_ADMIN
+
+[Install]
+WantedBy=multi-user.target

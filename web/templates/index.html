@@ -1,0 +1,149 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>LAN Sentinel</title>
+    <link rel="stylesheet" href="{{ url_for('static', filename='style.css') }}">
+</head>
+<body>
+    <header class="topbar">
+        <div class="brand">
+            <svg width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+                <rect x="2" y="2" width="20" height="20" rx="2"/>
+                <path d="M12 6v12M6 12h12"/>
+                <circle cx="12" cy="12" r="2" fill="currentColor"/>
+            </svg>
+            <h1>LAN Sentinel</h1>
+        </div>
+        <div class="status-indicators">
+            <span id="conn-status" class="status-dot disconnected" title="SSE Connection"></span>
+            <span id="collector-status" class="badge">collector: …</span>
+            <span id="dns-status" class="badge">dns: …</span>
+            <span id="device-count" class="badge">0 devices</span>
+            <span id="online-count" class="badge ok">0 online</span>
+            <span id="alert-count" class="badge warning">0 alerts</span>
+        </div>
+    </header>
+
+    <main class="container">
+        <!-- Alerts Panel -->
+        <section class="panel alerts-panel" id="alerts-panel">
+            <div class="panel-header">
+                <h2>Alerts</h2>
+                <div class="panel-controls">
+                    <label class="toggle">
+                        <input type="checkbox" id="unacked-only" checked>
+                        <span>Unacked only</span>
+                    </label>
+                </div>
+            </div>
+            <div class="alerts-list" id="alerts-list"></div>
+        </section>
+
+        <!-- Devices Table -->
+        <section class="panel devices-panel">
+            <div class="panel-header">
+                <h2>Devices</h2>
+                <input type="text" id="device-filter" placeholder="Filter devices..." class="filter-input">
+            </div>
+            <div class="table-wrapper">
+                <table id="devices-table">
+                    <thead>
+                        <tr>
+                            <th>IP</th>
+                            <th>Status</th>
+                            <th>MAC</th>
+                            <th>Hostname</th>
+                            <th>Vendor</th>
+                            <th>Last Seen</th>
+                            <th>Trust</th>
+                            <th>Actions</th>
+                        </tr>
+                    </thead>
+                    <tbody id="devices-tbody"></tbody>
+                </table>
+            </div>
+        </section>
+
+        <!-- Network health panels -->
+        <section class="panel metrics-panel">
+            <div class="panel-header">
+                <h2>Live Traffic</h2>
+                <span id="iface-summary" class="badge">sampling…</span>
+            </div>
+            <div class="metrics-body">
+                <svg id="bandwidth-chart" class="spark" viewBox="0 0 300 90" preserveAspectRatio="none"></svg>
+                <div id="iface-stats" class="metric-stats"></div>
+            </div>
+        </section>
+
+        <section class="panel metrics-panel">
+            <div class="panel-header">
+                <h2>Latency</h2>
+                <span id="ping-target" class="badge">gateway</span>
+            </div>
+            <div class="metrics-body">
+                <svg id="ping-chart" class="spark" viewBox="0 0 300 90" preserveAspectRatio="none"></svg>
+                <div id="ping-stats" class="metric-stats"></div>
+            </div>
+        </section>
+
+        <!-- mDNS services -->
+        <section class="panel services-panel">
+            <div class="panel-header">
+                <h2>mDNS Services</h2>
+                <span id="services-count" class="badge">0</span>
+            </div>
+            <div class="services-list" id="services-list"></div>
+        </section>
+
+        <!-- Diagnostics toolkit -->
+        <section class="panel tools-panel">
+            <div class="panel-header"><h2>Network Tools</h2><span class="badge">LAN targets only</span></div>
+            <div class="tools-body">
+                <div class="tool-controls">
+                    <select id="tool-kind" class="tool-select">
+                        <option value="ping">Ping</option>
+                        <option value="traceroute">Traceroute</option>
+                        <option value="tcp">TCP connect</option>
+                        <option value="dns">DNS lookup</option>
+                    </select>
+                    <input type="text" id="tool-target" class="filter-input" placeholder="192.168.2.1" value="192.168.2.1">
+                    <input type="number" id="tool-port" class="tool-port" value="80" min="1" max="65535" hidden>
+                    <button class="btn btn-run" id="tool-run">Run</button>
+                </div>
+                <pre class="tool-output" id="tool-output">Ready.</pre>
+            </div>
+        </section>
+
+        <!-- DNS Queries -->
+        <section class="panel dns-panel" id="dns-panel">
+            <div class="panel-header">
+                <h2>DNS Queries (live)</h2>
+            </div>
+            <div class="dns-list" id="dns-list"></div>
+        </section>
+
+        <!-- Device Detail Modal -->
+        <dialog id="device-modal" class="modal">
+            <div class="modal-content">
+                <header class="modal-header">
+                    <h3 id="modal-title">Device Details</h3>
+                    <button class="close-btn" onclick="closeModal()">×</button>
+                </header>
+                <div class="modal-body">
+                    <div class="detail-grid" id="device-detail"></div>
+                    <h4>IP History</h4>
+                    <table class="history-table">
+                        <thead><tr><th>IP</th><th>Timestamp</th></tr></thead>
+                        <tbody id="history-tbody"></tbody>
+                    </table>
+                </div>
+            </div>
+        </dialog>
+    </main>
+
+    <script src="{{ url_for('static', filename='app.js') }}"></script>
+</body>
+</html>
