@@ -192,9 +192,13 @@ class ApiSecurityTests(unittest.TestCase):
     def test_token_required_when_configured(self):
         with patch.object(webapp, "TOKEN", "s3cret"):
             self.assertEqual(self.client.get("/api/stats").status_code, 401)
-            self.assertEqual(self.client.get("/?token=wrong").status_code, 401)
-            self.assertEqual(self.client.get("/?token=s3cret").status_code, 302)  # sets cookie
+            self.assertEqual(self.client.post("/login", data={"token": "wrong"}).status_code, 401)
+            self.assertEqual(self.client.post("/login", data={"token": "s3cret"}).status_code, 302)
             self.assertEqual(self.client.get("/api/stats").status_code, 200)
+
+    def test_rebinding_host_rejected_in_local_mode(self):
+        res = self.client.get("/api/stats", headers={"Host": "attacker.example:5001"})
+        self.assertEqual(res.status_code, 403)
 
 
 class ResolveTargetTests(unittest.TestCase):

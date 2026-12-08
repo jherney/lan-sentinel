@@ -23,28 +23,48 @@ from nettools import resolve_private_target, validate_private_target, ping_host,
 app = Flask(__name__, template_folder="templates", static_folder="static")
 
 # Access control. Default bind is localhost. Set LAN_SENTINEL_HOST=0.0.0.0 to serve the LAN;
-# then LAN_SENTINEL_TOKEN is required. Open http://host:5001/?token=<token> once to set a cookie.
+# then LAN_SENTINEL_TOKEN is required and you sign in once at /login (token is never put in a URL).
 HOST = os.environ.get("LAN_SENTINEL_HOST", "127.0.0.1")
 TOKEN = os.environ.get("LAN_SENTINEL_TOKEN", "")
-COOKIE = "lan_sentinel_token"
+COOKIE = "lan_sentinel_session"
+LOCAL_HOSTS = {"127.0.0.1", "localhost", "[::1]"}
+
+def _session_value() -> str:
+    """Cookie value derived from the token, so the raw token is never stored client-side."""
+    return hmac.new(TOKEN.encode(), b"lan-sentinel-session", hashlib.sha256).hexdigest()
+
+LOGIN_PAGE = (
+    "<!doctype html><title>LAN Sentinel login</title>"
+    "<form method=post action=/login><input type=password name=token autofocus "
+    "placeholder='Access token'> <button>Sign in</button></form>"
+)
 
 @app.before_request
 def guard():
-    # CSRF: a browser tab on another site must not be able to POST to the dashboard.
+    if not TOKEN:
+        # Localhost-only mode: reject DNS-rebinding by requiring a loopback Host header.
+        if request.host.rsplit(":", 1)[0] not in LOCAL_HOSTS:
+            return jsonify({"ok": False, "error": "Bad Host header"}), 403
     if request.method == "POST":
+        # CSRF: a page on another site must not be able to POST to the dashboard.
         origin = request.headers.get("Origin")
         if origin and origin.split("://", 1)[-1] != request.host:
             return jsonify({"ok": False, "error": "Cross-origin request blocked"}), 403
-    if not TOKEN:
+    if not TOKEN or request.path == "/login":
         return None
-    supplied = request.args.get("token", "")
-    if supplied and hmac.compare_digest(supplied, TOKEN):
-        resp = redirect(request.path)
-        resp.set_cookie(COOKIE, TOKEN, httponly=True, samesite="Strict")
-        return resp
-    if not hmac.compare_digest(request.cookies.get(COOKIE, ""), TOKEN):
-        return jsonify({"ok": False, "error": "Unauthorized — open /?token=<LAN_SENTINEL_TOKEN>"}), 401
+    if not hmac.compare_digest(request.cookies.get(COOKIE, ""), _session_value()):
+        return jsonify({"ok": False, "error": "Unauthorized — sign in at /login"}), 401
     return None
+
+@app.route("/login", methods=["GET", "POST"])
+def login():
+    if request.method == "GET":
+        return LOGIN_PAGE
+    if TOKEN and hmac.compare_digest(request.form.get("token", ""), TOKEN):
+        resp = redirect("/")
+        resp.set_cookie(COOKIE, _session_value(), httponly=True, samesite="Strict")
+        return resp
+    return jsonify({"ok": False, "error": "Wrong token"}), 401
 
 # SSE clients - each client gets a queue.Queue
 sse_clients: list[queue.Queue] = []

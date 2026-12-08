@@ -115,7 +115,7 @@ LAN_SENTINEL_HOST=0.0.0.0 LAN_SENTINEL_TOKEN=$(openssl rand -hex 16) ./start.sh
 sudo firewall-cmd --add-port=5001/tcp --permanent && sudo firewall-cmd --reload
 ```
 
-Open `http://<server-lan-ip>:5001/?token=<token>` once per browser; it sets a cookie.
+Open `http://<server-lan-ip>:5001/login` once per browser and enter the token; it sets a session cookie (the token never appears in a URL or log).
 The app refuses to bind a non-local address without a token. Cross-origin POSTs are rejected.
 
 ## API Endpoints
