@@ -1,24 +1,50 @@
 #!/usr/bin/env python3
 """LAN Sentinel web dashboard — Flask + SSE, vanilla JS frontend."""
-from flask import Flask, render_template, jsonify, request, Response, stream_with_context
+from flask import Flask, render_template, jsonify, request, Response, stream_with_context, redirect
 import json
 import time
 import sys
 import threading
 import queue
 import hashlib
+import hmac
+import os
 from datetime import datetime
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).parent.parent / "collector"))
 from netcore import (
     init_db, get_recent_devices, get_recent_alerts, get_dns_queries, get_device_history,
-    acknowledge_alert, set_device_trust, get_stats, get_meta, get_gateway_ips, DB_PATH,
+    acknowledge_alert, set_device_trust, get_stats, get_meta, get_gateway_ips,
     get_ping_samples, get_ping_summary, get_uptime_pcts, get_iface_samples, get_device_statuses, get_services,
 )
-from nettools import validate_private_target, ping_host, run_traceroute, tcp_check, dns_lookup, send_wol
+from nettools import resolve_private_target, validate_private_target, ping_host, run_traceroute, tcp_check, dns_lookup, send_wol
 
 app = Flask(__name__, template_folder="templates", static_folder="static")
+
+# Access control. Default bind is localhost. Set LAN_SENTINEL_HOST=0.0.0.0 to serve the LAN;
+# then LAN_SENTINEL_TOKEN is required. Open http://host:5001/?token=<token> once to set a cookie.
+HOST = os.environ.get("LAN_SENTINEL_HOST", "127.0.0.1")
+TOKEN = os.environ.get("LAN_SENTINEL_TOKEN", "")
+COOKIE = "lan_sentinel_token"
+
+@app.before_request
+def guard():
+    # CSRF: a browser tab on another site must not be able to POST to the dashboard.
+    if request.method == "POST":
+        origin = request.headers.get("Origin")
+        if origin and origin.split("://", 1)[-1] != request.host:
+            return jsonify({"ok": False, "error": "Cross-origin request blocked"}), 403
+    if not TOKEN:
+        return None
+    supplied = request.args.get("token", "")
+    if supplied and hmac.compare_digest(supplied, TOKEN):
+        resp = redirect(request.path)
+        resp.set_cookie(COOKIE, TOKEN, httponly=True, samesite="Strict")
+        return resp
+    if not hmac.compare_digest(request.cookies.get(COOKIE, ""), TOKEN):
+        return jsonify({"ok": False, "error": "Unauthorized — open /?token=<LAN_SENTINEL_TOKEN>"}), 401
+    return None
 
 # SSE clients - each client gets a queue.Queue
 sse_clients: list[queue.Queue] = []
@@ -169,23 +195,23 @@ def api_tools():
     target = str(data.get("target", "")).strip()
     if kind not in ("ping", "traceroute", "tcp", "dns"):
         return jsonify({"ok": False, "error": "Unknown tool (ping/traceroute/tcp/dns)"}), 400
-    ok, err = validate_private_target(target)
-    if not ok:
+    ip, err = resolve_private_target(target)
+    if ip is None:
         return jsonify({"ok": False, "error": err}), 400
     with _tool_semaphore:
         try:
             if kind == "ping":
-                reachable, rtt, raw = ping_host(target, count=2, timeout=1)
+                reachable, rtt, raw = ping_host(ip, count=2, timeout=1)
                 output = (f"{target}: reachable, avg RTT {rtt} ms\n" if reachable else f"{target}: unreachable\n")
                 output += raw.strip()
             elif kind == "traceroute":
-                output = run_traceroute(target)
+                output = run_traceroute(ip)
             elif kind == "tcp":
                 try:
                     port = int(data.get("port", 80))
                 except (TypeError, ValueError):
                     return jsonify({"ok": False, "error": "Port must be an integer"}), 400
-                output = tcp_check(target, port)
+                output = tcp_check(ip, port)
             else:
                 output = dns_lookup(target)
         except Exception as e:
@@ -208,7 +234,6 @@ def api_wake(mac: str):
     if not sent:
         return jsonify({"ok": False, "error": msg}), 500
     _wol_last[mac] = now
-    sse_broadcast("device_wake", {"mac": mac, "message": msg})
     return jsonify({"ok": True, "message": msg})
 
 @app.route("/events")
@@ -261,6 +286,8 @@ def background_updater():
             print(f"[updater] error: {e}", flush=True)
 
 if __name__ == "__main__":
+    if HOST not in ("127.0.0.1", "localhost", "::1") and not TOKEN:
+        sys.exit("Refusing to bind %s without LAN_SENTINEL_TOKEN (dashboard can send WoL and run probes)." % HOST)
     init_db()
     threading.Thread(target=background_updater, daemon=True).start()
-    app.run(host="127.0.0.1", port=5001, debug=False, threaded=True)
+    app.run(host=HOST, port=5001, debug=False, threaded=True)

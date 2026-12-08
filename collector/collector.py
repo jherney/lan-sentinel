@@ -19,7 +19,7 @@ from netcore import (
     add_port_scan, alert_recently_fired, get_recent_devices, set_meta,
     add_ping_sample, now_iso, read_iface_rates, add_iface_samples, replace_services,
     set_device_status, get_device_statuses, get_last_port_scan, prune_old_data,
-    Device, DnsQuery, Alert, DB_PATH, DEFAULT_SCAN_PORTS,
+    Device, DnsQuery, Alert, DB_PATH,
 )
 from nettools import ping_host, scan_mdns_services, diff_ports
 

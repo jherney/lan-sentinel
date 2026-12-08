@@ -184,6 +184,25 @@ class ApiSecurityTests(unittest.TestCase):
             self.assertEqual(res.status_code, 200, path)
             json.loads(res.data)
 
+    def test_cross_origin_post_blocked(self):
+        res = self.client.post("/api/tools", json={"kind": "ping", "target": "127.0.0.1"},
+                               headers={"Origin": "http://evil.example"})
+        self.assertEqual(res.status_code, 403)
+
+    def test_token_required_when_configured(self):
+        with patch.object(webapp, "TOKEN", "s3cret"):
+            self.assertEqual(self.client.get("/api/stats").status_code, 401)
+            self.assertEqual(self.client.get("/?token=wrong").status_code, 401)
+            self.assertEqual(self.client.get("/?token=s3cret").status_code, 302)  # sets cookie
+            self.assertEqual(self.client.get("/api/stats").status_code, 200)
+
+
+class ResolveTargetTests(unittest.TestCase):
+    def test_returns_pinned_ip_and_rejects_leading_dash(self):
+        self.assertEqual(nettools.resolve_private_target("192.168.1.5"), ("192.168.1.5", ""))
+        self.assertIsNone(nettools.resolve_private_target("-oProxy")[0])
+        self.assertIsNone(nettools.resolve_private_target("8.8.8.8")[0])
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

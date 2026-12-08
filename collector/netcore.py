@@ -9,6 +9,7 @@ from datetime import datetime
 from pathlib import Path
 from typing import Optional
 import threading
+from contextlib import closing
 
 DB_PATH = Path(__file__).parent.parent / "data" / "lan_sentinel.db"
 DB_PATH.parent.mkdir(exist_ok=True)
@@ -50,9 +51,14 @@ class Alert:
     device_mac: str = ""
     acknowledged: bool = False
 
+def _connect() -> sqlite3.Connection:
+    """New connection; 10s busy timeout since collector and web write the same file."""
+    return sqlite3.connect(DB_PATH, timeout=10)
+
 def init_db():
     """Create tables if they don't exist."""
-    with sqlite3.connect(DB_PATH) as conn:
+    with closing(_connect()) as conn:
+        conn.execute("PRAGMA journal_mode=WAL")  # readers don't block the collector's writes
         conn.executescript("""
             CREATE TABLE IF NOT EXISTS devices (
                 mac TEXT PRIMARY KEY,
@@ -310,14 +316,14 @@ _db_lock = threading.Lock()
 
 def _db_select(query: str, params: tuple = ()) -> list[dict]:
     with _db_lock:
-        with sqlite3.connect(DB_PATH) as conn:
+        with closing(_connect()) as conn:
             conn.row_factory = sqlite3.Row
             cur = conn.execute(query, params)
             return [dict(row) for row in cur.fetchall()]
 
 def _db_exec(query: str, params: tuple = ()) -> int:
     with _db_lock:
-        with sqlite3.connect(DB_PATH) as conn:
+        with closing(_connect()) as conn:
             cur = conn.execute(query, params)
             conn.commit()
             return cur.lastrowid or 0
@@ -328,7 +334,7 @@ def now_iso() -> str:
 def _db_tx(fn):
     """Run fn(conn) under the DB lock in one committed transaction."""
     with _db_lock:
-        with sqlite3.connect(DB_PATH) as conn:
+        with closing(_connect()) as conn:
             result = fn(conn)
             conn.commit()
             return result
@@ -592,6 +598,7 @@ def prune_old_data(hours: int = 24):
         conn.execute("DELETE FROM dns_queries WHERE timestamp<?", (log_cut,))
         conn.execute("DELETE FROM port_scans WHERE timestamp<?", (log_cut,))
         conn.execute("DELETE FROM alerts WHERE acknowledged=1 AND timestamp<?", (alert_cut,))
+        conn.execute("DELETE FROM device_history WHERE timestamp<?", (alert_cut,))
     _db_tx(work)
 
 def get_uptime_pcts(targets: list[str], minutes: int = 1440) -> dict[str, Optional[float]]:

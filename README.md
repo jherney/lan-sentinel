@@ -20,7 +20,6 @@ lan-sentinel/
 │       └── app.js      # Vanilla JS, real-time updates
 ├── data/               # SQLite database (auto-created)
 ├── tests/              # stdlib unittest suite (no pytest needed)
-├── alerts/             # Future: webhook/email handlers
 ├── start.sh            # One-command startup (dev)
 ├── lan-sentinel.service       # Systemd: web UI
 └── lan-sentinel-collector.service  # Systemd: collector daemon
@@ -54,7 +53,7 @@ cd ~/lan-sentinel
 ./start.sh
 # → Collector PID: XXXX
 # → Web UI PID: YYYY
-# → Open http://<your-lan-ip>:5001
+# → Open http://127.0.0.1:5001
 ```
 
 Requires:
@@ -109,14 +108,15 @@ Services run as your user, write only to `~/lan-sentinel/data/`, with minimal ca
 
 ## LAN Access
 
-The web UI binds `0.0.0.0:5001`. Open firewall for other devices:
+The web UI binds `127.0.0.1:5001` by default. To serve other devices, set a token and a bind address:
 
 ```bash
-sudo firewall-cmd --add-port=5001/tcp --permanent
-sudo firewall-cmd --reload
+LAN_SENTINEL_HOST=0.0.0.0 LAN_SENTINEL_TOKEN=$(openssl rand -hex 16) ./start.sh
+sudo firewall-cmd --add-port=5001/tcp --permanent && sudo firewall-cmd --reload
 ```
 
-Then visit `http://<server-lan-ip>:5001` from any device on the network.
+Open `http://<server-lan-ip>:5001/?token=<token>` once per browser; it sets a cookie.
+The app refuses to bind a non-local address without a token. Cross-origin POSTs are rejected.
 
 ## API Endpoints
 

@@ -21,18 +21,22 @@ PING_STATS_RE = re.compile(r"(\d+)\s+packets transmitted,\s*(\d+)\s+(?:packets )
 PING_RTT_RE = re.compile(r"(?:rtt|round-trip)\s+min/avg/max[^=]*=\s*[\d.]+/([\d.]+)/")
 
 
-def validate_private_target(target: str) -> tuple[bool, str]:
-    """Only LAN/private/loopback targets. Blocks SSRF via the tools API."""
+def resolve_private_target(target: str) -> tuple[Optional[str], str]:
+    """Resolve to ONE private/loopback/link-local IP. Returns (ip, "") or (None, error).
+
+    Callers must connect to the returned IP, not the hostname, so a DNS answer
+    cannot change between the check and the probe (DNS rebinding / SSRF).
+    """
     target = (target or "").strip()
-    if not target or not HOST_RE.fullmatch(target) or ".." in target:
-        return False, "Invalid target — use an IP or hostname (letters, digits, dots, dashes)"
+    if not target or not HOST_RE.fullmatch(target) or ".." in target or target.startswith("-"):
+        return None, "Invalid target — use an IP or hostname (letters, digits, dots, dashes)"
     try:
         ips = [ipaddress.ip_address(target)]
     except ValueError:
         try:
             infos = socket.getaddrinfo(target, None, type=socket.SOCK_STREAM)
         except Exception:
-            return False, "Could not resolve target"
+            return None, "Could not resolve target"
         ips = []
         for info in infos:
             try:
@@ -40,11 +44,17 @@ def validate_private_target(target: str) -> tuple[bool, str]:
             except ValueError:
                 pass
         if not ips:
-            return False, "Could not resolve target"
+            return None, "Could not resolve target"
     for ip in ips:
         if not (ip.is_private or ip.is_loopback or ip.is_link_local):
-            return False, "Only private/LAN targets are allowed"
-    return True, ""
+            return None, "Only private/LAN targets are allowed"
+    return str(ips[0]), ""
+
+
+def validate_private_target(target: str) -> tuple[bool, str]:
+    """Only LAN/private/loopback targets. Blocks SSRF via the tools API."""
+    ip, err = resolve_private_target(target)
+    return ip is not None, err
 
 
 def parse_ping(output: str) -> tuple[bool, Optional[float]]:

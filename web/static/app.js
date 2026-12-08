@@ -10,9 +10,7 @@
         bandwidth: [],
         ping: { target: '', summary: {}, samples: [] },
         services: [],
-        sse: null,
-        reconnectAttempts: 0,
-        maxReconnectAttempts: 10
+        sse: null
     };
 
     // DOM Elements
@@ -48,12 +46,12 @@
     };
 
     // Utility
-    const fmtTime = (iso) => {
-        try { return new Date(iso).toLocaleTimeString(); } catch { return iso; }
+    const fmtWith = (iso, method) => {
+        const d = new Date(iso);
+        return isNaN(d) ? String(iso || '\u2014') : d[method]();
     };
-    const fmtDateTime = (iso) => {
-        try { return new Date(iso).toLocaleString(); } catch { return iso; }
-    };
+    const fmtTime = (iso) => fmtWith(iso, 'toLocaleTimeString');
+    const fmtDateTime = (iso) => fmtWith(iso, 'toLocaleString');
     function escapeHtml(s) {
         return String(s)
             .replace(/&/g, '&amp;')
@@ -86,24 +84,18 @@
     }
 
     // SSE Connection
+    // EventSource reconnects on its own after a drop; we only mirror its state in the badge.
     function connectSSE() {
-        if (state.sse) { state.sse.close(); }
         state.sse = new EventSource('/events');
 
         state.sse.onopen = () => {
             els.connStatus.classList.remove('disconnected');
             els.connStatus.classList.add('connected');
-            state.reconnectAttempts = 0;
         };
 
         state.sse.onerror = () => {
             els.connStatus.classList.remove('connected');
             els.connStatus.classList.add('disconnected');
-            state.reconnectAttempts++;
-            if (state.reconnectAttempts <= state.maxReconnectAttempts) {
-                const delay = Math.min(1000 * Math.pow(2, state.reconnectAttempts), 30000);
-                setTimeout(connectSSE, delay);
-            }
         };
 
         state.sse.addEventListener('stats', (e) => updateStats(JSON.parse(e.data)));
@@ -365,9 +357,7 @@
             var result = await api('/api/tools', { method: 'POST', body: JSON.stringify(body) });
             els.toolOutput.textContent = result.output || '(no output)';
         } catch (err) {
-            var msg = err.message || String(err);
-            try { msg = (await err.response.json()).error || msg; } catch (_) { /* keep */ }
-            els.toolOutput.textContent = 'Error: ' + msg;
+            els.toolOutput.textContent = 'Error: ' + (err.message || String(err));
         } finally {
             els.toolRun.disabled = false;
         }
