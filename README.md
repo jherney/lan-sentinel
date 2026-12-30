@@ -106,6 +106,63 @@ journalctl -u lan-sentinel -f
 
 Services run as your user, write only to `~/lan-sentinel/data/`, with minimal capabilities (`CAP_NET_RAW`, `CAP_NET_ADMIN` for ARP/nmap).
 
+## Production System-wide Deploy (gunicorn + systemd)
+
+For production, run the web dashboard under gunicorn via a systemd unit (the collector unit stays as-is):
+
+```bash
+# System-wide gunicorn unit: /etc/systemd/system/lan-sentinel.service
+[Unit]
+Description=LAN Sentinel Network Monitor (gunicorn)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+User=jherney
+Group=jherney
+WorkingDirectory=/home/jherney/lan-sentinel
+Environment=LAN_SENTINEL_TOKEN=abc12def34567890abcdef1234567890abcdef12
+Environment=LAN_SENTINEL_HOST=0.0.0.0
+ExecStart=/home/jherney/lan-sentinel/.venv/bin/gunicorn -w 4 --bind 0.0.0.0:5001 --access-logfile /home/jherney/lan-sentinel/data/web.log web.app:app
+Restart=on-failure
+RestartSec=5
+StandardOutput=journal
+StandardError=journal
+CapabilityBoundingSet=CAP_NET_RAW CAP_NET_ADMIN
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectSystem=strict
+ProtectHome=read-only
+ReadWritePaths=/home/jherney/lan-sentinel/data
+
+[Install]
+WantedBy=multi-user.target
+
+# Enable & start
+sudo cp lan-sentinel*.service /etc/systemd/system/
+sudo systemctl daemon-reload
+sudo systemctl enable --now lan-sentinel
+
+# Check status
+systemctl status lan-sentinel
+```
+
+## Production WSGI (gunicorn)
+
+For production deployments, run the Flask app under gunicorn instead of `app.run()`:
+
+```bash
+# Install gunicorn
+$ pip install gunicorn
+
+# Production bind example
+LAN_SENTINEL_HOST=0.0.0.0 LAN_SENTINEL_TOKEN=abc12def34567890abcdef1234567890abcdef12 \
+    gunicorn -w 4 --bind 0.0.0.0:5001 --access-logfile /home/jherney/lan-sentinel/data/web.log \
+             web.app:app
+```
+
+See the Systemd System-wide section below for a sample unit file.
+
 ## LAN Access
 
 The web UI binds `127.0.0.1:5001` by default. To serve other devices, set a token and a bind address:

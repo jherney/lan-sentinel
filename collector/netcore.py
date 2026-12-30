@@ -53,12 +53,33 @@ class Alert:
 
 def _connect() -> sqlite3.Connection:
     """New connection; 10s busy timeout since collector and web write the same file."""
-    return sqlite3.connect(DB_PATH, timeout=10)
+    conn = sqlite3.connect(DB_PATH, timeout=10)
+    conn.execute("PRAGMA journal_mode=WAL")
+    conn.execute("PRAGMA wal_autocheckpoint=1000")
+    return conn
+
+def _db_retry(fn, attempts: int = 5) -> object:
+    """Run db fn with exponential backoff on 'database is locked' errors.
+
+    Sleeps 0.05s, 0.1s, 0.2s, 0.4s, 0.8s between retries (~1.55s total).
+    """
+    delay = 0.05
+    last_err = None
+    for attempt in range(attempts):
+        try:
+            return fn()
+        except sqlite3.OperationalError as e:
+            last_err = e
+            if "locked" not in str(e).lower() or attempt == attempts - 1:
+                raise
+            time.sleep(delay)
+            delay *= 2
+    raise last_err
 
 def init_db():
     """Create tables if they don't exist."""
     with closing(_connect()) as conn:
-        conn.execute("PRAGMA journal_mode=WAL")  # readers don't block the collector's writes
+        conn.execute("PRAGMA wal_autocheckpoint=1000")
         conn.executescript("""
             CREATE TABLE IF NOT EXISTS devices (
                 mac TEXT PRIMARY KEY,
@@ -219,7 +240,7 @@ def get_gateway_ips() -> list[str]:
     """Default-route gateway IPs (may be multiple with multi-WAN)."""
     ips = []
     try:
-        out = subprocess.check_output(["ip", "-4", "route", "show", "default"], text=True, stderr=subprocess.DEVNULL)
+        out = subprocess.check_output(["ip", "route", "show", "default"], text=True, stderr=subprocess.DEVNULL)
         for m in re.finditer(r"default via (\S+)", out):
             if m.group(1) not in ips:
                 ips.append(m.group(1))
@@ -315,29 +336,35 @@ def scan_ports(target_ip: str, ports: str = DEFAULT_SCAN_PORTS) -> list[int]:
 _db_lock = threading.Lock()
 
 def _db_select(query: str, params: tuple = ()) -> list[dict]:
-    with _db_lock:
-        with closing(_connect()) as conn:
-            conn.row_factory = sqlite3.Row
-            cur = conn.execute(query, params)
-            return [dict(row) for row in cur.fetchall()]
+    def work() -> list[dict]:
+        with _db_lock:
+            with closing(_connect()) as conn:
+                conn.row_factory = sqlite3.Row
+                cur = conn.execute(query, params)
+                return [dict(row) for row in cur.fetchall()]
+    return _db_retry(work)
 
 def _db_exec(query: str, params: tuple = ()) -> int:
-    with _db_lock:
-        with closing(_connect()) as conn:
-            cur = conn.execute(query, params)
-            conn.commit()
-            return cur.lastrowid or 0
+    def work() -> int:
+        with _db_lock:
+            with closing(_connect()) as conn:
+                cur = conn.execute(query, params)
+                conn.commit()
+                return cur.lastrowid or 0
+    return _db_retry(work)
 
 def now_iso() -> str:
     return datetime.now().isoformat()
 
 def _db_tx(fn):
     """Run fn(conn) under the DB lock in one committed transaction."""
-    with _db_lock:
-        with closing(_connect()) as conn:
-            result = fn(conn)
-            conn.commit()
-            return result
+    def work():
+        with _db_lock:
+            with closing(_connect()) as conn:
+                result = fn(conn)
+                conn.commit()
+                return result
+    return _db_retry(work)
 
 def set_meta(key: str, value: str):
     _db_exec("INSERT INTO meta (key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value=excluded.value",

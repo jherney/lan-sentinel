@@ -50,11 +50,16 @@ def guard():
         origin = request.headers.get("Origin")
         if origin and origin.split("://", 1)[-1] != request.host:
             return jsonify({"ok": False, "error": "Cross-origin request blocked"}), 403
-    if not TOKEN or request.path == "/login":
+    if not TOKEN or request.path in ("/login", "/health"):
         return None
     if not hmac.compare_digest(request.cookies.get(COOKIE, ""), _session_value()):
         return jsonify({"ok": False, "error": "Unauthorized — sign in at /login"}), 401
     return None
+
+@app.route("/health")
+def health():
+    """Liveness endpoint for load balancers and systemd watchdogs (no auth)."""
+    return jsonify({"ok": True})
 
 @app.route("/login", methods=["GET", "POST"])
 def login():
@@ -310,4 +315,9 @@ if __name__ == "__main__":
         sys.exit("Refusing to bind %s without LAN_SENTINEL_TOKEN (dashboard can send WoL and run probes)." % HOST)
     init_db()
     threading.Thread(target=background_updater, daemon=True).start()
+    import signal
+    def _shutdown(*_):
+        sys.exit(0)
+    signal.signal(signal.SIGTERM, _shutdown)
+    signal.signal(signal.SIGINT, _shutdown)
     app.run(host=HOST, port=5001, debug=False, threaded=True)
