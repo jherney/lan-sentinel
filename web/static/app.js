@@ -42,7 +42,9 @@
         deviceModal: document.getElementById('device-modal'),
         modalTitle: document.getElementById('modal-title'),
         deviceDetail: document.getElementById('device-detail'),
-        historyTbody: document.getElementById('history-tbody')
+        historyTbody: document.getElementById('history-tbody'),
+        portsSection: document.getElementById('ports-section'),
+        closeModalButton: document.getElementById('close-modal')
     };
 
     // Utility
@@ -91,6 +93,9 @@
         state.sse.onopen = () => {
             els.connStatus.classList.remove('disconnected');
             els.connStatus.classList.add('connected');
+            // EventSource reconnects by itself, but missed events are not
+            // replayed. Re-sync device/alerts panels on every (re)connect.
+            refreshDevicesAndAlerts();
         };
 
         state.sse.onerror = () => {
@@ -121,6 +126,21 @@
     }
 
     // Initial Load
+    async function refreshDevicesAndAlerts() {
+        try {
+            const [devices, alerts] = await Promise.all([
+                api('/api/devices?limit=100'),
+                api('/api/alerts?limit=50')
+            ]);
+            devices.forEach(function(d) { state.devices.set(d.mac, d); });
+            state.alerts = new Map(alerts.map(function(a) { return [a.id, a]; }));
+            renderDevices();
+            renderAlerts();
+        } catch (err) {
+            console.error('Refresh failed:', err);
+        }
+    }
+
     async function loadInitial() {
         try {
             const [stats, devices, alerts, dns, status, bandwidth, ping, services] = await Promise.all([
@@ -210,10 +230,10 @@
                 '<td class="time">' + fmtTime(d.last_seen) + '</td>' +
                 '<td><span class="trust-badge ' + trustClass + '">' + trustIcon + trustText + '</span></td>' +
                 '<td>' +
-                '<button class="btn btn-detail" data-action="detail" data-mac="' + mac + '">Details</button>' +
-                '<button class="btn btn-trust ' + (d.is_trusted ? 'trusted' : '') + '" data-action="trust" data-mac="' + mac + '" data-trusted="' + (!d.is_trusted) + '" ' + (d.is_gateway ? 'disabled' : '') + '>' +
+                '<button class="btn btn-detail" data-action="detail" data-mac="' + mac + '" aria-label="Details for ' + escapeHtml(d.ip) + '">Details</button>' +
+                '<button class="btn btn-trust ' + (d.is_trusted ? 'trusted' : '') + '" data-action="trust" data-mac="' + mac + '" data-trusted="' + (!d.is_trusted) + '" ' + (d.is_gateway ? 'disabled' : '') + ' aria-label="' + (d.is_trusted ? 'Untrust' : 'Trust') + ' ' + escapeHtml(d.ip) + '">' +
                 (d.is_trusted ? 'Untrust' : 'Trust') + '</button>' +
-                '<button class="btn btn-wake" data-action="wake" data-mac="' + mac + '" title="Send Wake-on-LAN magic packet">Wake</button>' +
+                '<button class="btn btn-wake" data-action="wake" data-mac="' + mac + '" title="Send Wake-on-LAN magic packet" aria-label="Wake ' + escapeHtml(d.ip) + '">Wake</button>' +
                 '</td></tr>';
         }).join('') || '<tr><td colspan="8" class="empty">No devices found</td></tr>';
     }
@@ -232,7 +252,7 @@
                 '<span class="alert-category">' + escapeHtml(a.category) + '</span>' +
                 '<span>' + fmtDateTime(a.timestamp) + '</span>' +
                 '</div>' +
-                (!a.acknowledged ? '<button class="btn btn-ack" data-action="ack" data-id="' + a.id + '">Acknowledge</button>' : '') +
+                (!a.acknowledged ? '<button class="btn btn-ack" data-action="ack" data-id="' + a.id + '" aria-label="Acknowledge alert ' + a.id + '">Acknowledge</button>' : '') +
                 '</div>' +
                 '<div class="alert-message">' + escapeHtml(a.message) + '</div>' +
                 '<div class="alert-meta">' +
@@ -363,6 +383,23 @@
         }
     }
 
+    function renderPorts(data) {
+        if (!data.scans || !data.scans.length) {
+            return '<h4>Open Ports</h4><div class="empty">No port scans yet</div>';
+        }
+        var chip = function(port) { return '<span class="port-chip">' + port + '</span>'; };
+        var latest = data.scans[0].ports || [];
+        var latestHtml = latest.length ? latest.map(chip).join('') : '<span class="empty">No open ports</span>';
+        var rows = data.scans.slice(0, 10).map(function(s) {
+            var ports = (s.ports && s.ports.length) ? s.ports.map(chip).join(' ') : '—';
+            return '<tr><td class="time">' + fmtDateTime(s.timestamp) + '</td><td>' + ports + '</td></tr>';
+        }).join('');
+        return '<h4>Open Ports</h4>' +
+            '<div class="port-current"><span class="detail-label">Latest</span><div class="port-chips">' + latestHtml + '</div></div>' +
+            '<table class="history-table ports-table"><thead><tr><th>Scan</th><th>Open ports</th></tr></thead><tbody>' +
+            rows + '</tbody></table>';
+    }
+
     async function showDeviceDetail(mac) {
         var dev = state.devices.get(mac);
         if (!dev) return;
@@ -381,6 +418,8 @@
             els.historyTbody.innerHTML = history.map(function(h) {
                 return '<tr><td class="ip">' + escapeHtml(h.ip) + '</td><td class="time">' + fmtDateTime(h.timestamp) + '</td></tr>';
             }).join('') || '<tr><td colspan="2" class="empty">No history</td></tr>';
+            var ports = await api('/api/device/' + encodeURIComponent(mac) + '/ports');
+            els.portsSection.innerHTML = renderPorts(ports);
         } catch (err) { console.error('History load failed:', err); }
         els.deviceModal.showModal();
     }
@@ -388,6 +427,10 @@
     window.closeModal = function() {
         els.deviceModal.close();
     };
+
+    if (els.closeModalButton) {
+        els.closeModalButton.addEventListener('click', closeModal);
+    }
 
     // SSE Event Handlers
     function updateDevices(devices) {

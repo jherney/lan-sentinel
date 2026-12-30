@@ -1,14 +1,18 @@
 #!/usr/bin/env python3
 """LAN Sentinel web dashboard — Flask + SSE, vanilla JS frontend."""
 from flask import Flask, render_template, jsonify, request, Response, stream_with_context, redirect
+import csv
+import io
 import json
-import time
+import os
+import sqlite3
 import sys
+import tempfile
 import threading
+import time
 import queue
 import hashlib
 import hmac
-import os
 from datetime import datetime
 from pathlib import Path
 
@@ -17,7 +21,9 @@ from netcore import (
     init_db, get_recent_devices, get_recent_alerts, get_dns_queries, get_device_history,
     acknowledge_alert, set_device_trust, get_stats, get_meta, get_gateway_ips,
     get_ping_samples, get_ping_summary, get_uptime_pcts, get_iface_samples, get_device_statuses, get_services,
+    get_port_scan_history,
 )
+import netcore
 from nettools import resolve_private_target, validate_private_target, ping_host, run_traceroute, tcp_check, dns_lookup, send_wol
 
 app = Flask(__name__, template_folder="templates", static_folder="static")
@@ -38,6 +44,26 @@ LOGIN_PAGE = (
     "<form method=post action=/login><input type=password name=token autofocus "
     "placeholder='Access token'> <button>Sign in</button></form>"
 )
+
+def _is_https() -> bool:
+    if request.is_secure:
+        return True
+    proto = request.headers.get("X-Forwarded-Proto", "")
+    return proto.split(",", 1)[0].strip().lower() == "https"
+
+@app.after_request
+def security_headers(resp):
+    resp.headers.setdefault("X-Content-Type-Options", "nosniff")
+    resp.headers.setdefault("X-Frame-Options", "DENY")
+    resp.headers.setdefault("Referrer-Policy", "no-referrer")
+    resp.headers.setdefault("Cross-Origin-Opener-Policy", "same-origin")
+    resp.headers.setdefault("Content-Security-Policy",
+        "default-src 'self'; script-src 'self'; style-src 'self'; "
+        "img-src 'self' data:; connect-src 'self'; form-action 'self'; "
+        "frame-ancestors 'none'; base-uri 'none'")
+    if _is_https():
+        resp.headers.setdefault("Strict-Transport-Security", "max-age=31536000; includeSubDomains")
+    return resp
 
 @app.before_request
 def guard():
@@ -61,13 +87,33 @@ def health():
     """Liveness endpoint for load balancers and systemd watchdogs (no auth)."""
     return jsonify({"ok": True})
 
+@app.route("/healthz")
+def healthz():
+    """Readiness: DB reachable and collector heartbeat is fresh (no auth)."""
+    try:
+        heartbeat = get_meta("collector_heartbeat", "")
+        age = None
+        if heartbeat:
+            try:
+                age = (datetime.now() - datetime.fromisoformat(heartbeat)).total_seconds()
+            except ValueError:
+                age = None
+        if age is None or age > 120:
+            return jsonify({"ok": False, "collector_alive": False,
+                            "collector_heartbeat_age": age}), 503
+        return jsonify({"ok": True, "collector_alive": True,
+                        "collector_heartbeat_age": round(age)})
+    except Exception as e:
+        return jsonify({"ok": False, "error": str(e)}), 503
+
 @app.route("/login", methods=["GET", "POST"])
 def login():
     if request.method == "GET":
         return LOGIN_PAGE
     if TOKEN and hmac.compare_digest(request.form.get("token", ""), TOKEN):
         resp = redirect("/")
-        resp.set_cookie(COOKIE, _session_value(), httponly=True, samesite="Strict")
+        resp.set_cookie(COOKIE, _session_value(), httponly=True, samesite="Strict",
+                        secure=_is_https())
         return resp
     return jsonify({"ok": False, "error": "Wrong token"}), 401
 
@@ -78,6 +124,18 @@ sse_lock = threading.Lock()
 def clamp(value, high: int, low: int = 1) -> int:
     """Bound a client-supplied number (SQLite treats LIMIT -1 as unlimited)."""
     return max(low, min(low if value is None else value, high))
+
+def _csv_response(rows: list[dict], fields: list[str], filename: str) -> Response:
+    buf = io.StringIO()
+    writer = csv.DictWriter(buf, fieldnames=fields)
+    writer.writeheader()
+    writer.writerows(rows)
+    buf.seek(0)
+    return Response(
+        buf.getvalue(),
+        mimetype="text/csv",
+        headers={"Content-Disposition": f'attachment; filename="{filename}"'},
+    )
 
 def sse_broadcast(event: str, data):
     """Push event to all connected SSE clients."""
@@ -171,6 +229,19 @@ def api_device_history(mac: str):
     limit = clamp(request.args.get("limit", 50, type=int), 1000)
     return jsonify(get_device_history(mac, limit))
 
+@app.route("/api/device/<mac>/ports")
+def api_device_ports(mac: str):
+    device = next((d for d in get_recent_devices(500) if d.mac.lower() == mac.lower()), None)
+    if not device:
+        return jsonify({"ok": False, "error": "Unknown device"}), 404
+    scans = get_port_scan_history(device.ip, 50)
+    return jsonify({
+        "mac": device.mac,
+        "ip": device.ip,
+        "latest": scans[0]["ports"] if scans else [],
+        "scans": scans,
+    })
+
 @app.route("/api/alert/<int:alert_id>/ack", methods=["POST"])
 def api_ack_alert(alert_id: int):
     acknowledge_alert(alert_id)
@@ -212,6 +283,51 @@ def api_ping():
 @app.route("/api/services")
 def api_services():
     return jsonify(get_services())
+
+@app.route("/api/export/devices.csv")
+def api_export_devices():
+    rows = [{
+        "mac": d.mac, "ip": d.ip, "hostname": d.hostname, "vendor": d.vendor,
+        "first_seen": d.first_seen, "last_seen": d.last_seen,
+        "is_trusted": "true" if d.is_trusted else "false",
+        "is_gateway": "true" if d.is_gateway else "false",
+    } for d in get_recent_devices(100000)]
+    return _csv_response(rows, ["mac", "ip", "hostname", "vendor", "first_seen",
+                               "last_seen", "is_trusted", "is_gateway"],
+                        "lan-sentinel-devices.csv")
+
+@app.route("/api/export/alerts.csv")
+def api_export_alerts():
+    rows = [alert_json(a) for a in get_recent_alerts(100000)]
+    return _csv_response(rows, ["id", "timestamp", "level", "category", "message",
+                               "device_ip", "device_mac", "acknowledged"],
+                        "lan-sentinel-alerts.csv")
+
+@app.route("/api/backup")
+def api_backup():
+    """Consistent SQLite snapshot via the online backup API."""
+    fd, path = tempfile.mkstemp(suffix=".sqlite3")
+    os.close(fd)
+    try:
+        src = sqlite3.connect(netcore.DB_PATH)
+        dst = sqlite3.connect(path)
+        try:
+            src.backup(dst)
+        finally:
+            dst.close()
+            src.close()
+        with open(path, "rb") as f:
+            data = f.read()
+    finally:
+        try:
+            os.unlink(path)
+        except OSError:
+            pass
+    return Response(
+        data,
+        mimetype="application/octet-stream",
+        headers={"Content-Disposition": 'attachment; filename="lan-sentinel-backup.sqlite3"'},
+    )
 
 @app.route("/api/tools", methods=["POST"])
 def api_tools():

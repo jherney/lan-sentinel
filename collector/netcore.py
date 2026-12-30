@@ -474,13 +474,18 @@ def set_device_trust(mac: str, trusted: bool):
     _db_exec("UPDATE devices SET is_trusted=? WHERE mac=?", (int(trusted), mac.lower()))
 
 def get_stats() -> dict:
-    return {
-        "devices": _db_select("SELECT COUNT(*) as c FROM devices")[0]["c"],
-        "alerts_total": _db_select("SELECT COUNT(*) as c FROM alerts")[0]["c"],
-        "alerts_unacked": _db_select("SELECT COUNT(*) as c FROM alerts WHERE acknowledged=0")[0]["c"],
-        "dns_queries": _db_select("SELECT COUNT(*) as c FROM dns_queries")[0]["c"],
-        "online": _db_select("SELECT COUNT(*) as c FROM device_status WHERE online=1")[0]["c"],
-        "services": _db_select("SELECT COUNT(*) as c FROM services")[0]["c"],
+    row = _db_select("""
+        SELECT
+            (SELECT COUNT(*) FROM devices) AS devices,
+            (SELECT COUNT(*) FROM alerts) AS alerts_total,
+            (SELECT COUNT(*) FROM alerts WHERE acknowledged=0) AS alerts_unacked,
+            (SELECT COUNT(*) FROM dns_queries) AS dns_queries,
+            (SELECT COUNT(*) FROM device_status WHERE online=1) AS online,
+            (SELECT COUNT(*) FROM services) AS services
+    """)
+    return row[0] if row else {
+        "devices": 0, "alerts_total": 0, "alerts_unacked": 0,
+        "dns_queries": 0, "online": 0, "services": 0,
     }
 
 # ---- Health, bandwidth, mDNS services ----
@@ -614,17 +619,37 @@ def get_last_port_scan(ip: str) -> tuple[set[int], str]:
 def get_last_open_ports(ip: str) -> set[int]:
     return get_last_port_scan(ip)[0]
 
+def get_port_scan_history(ip: str, limit: int = 20) -> list[dict]:
+    """Recent port scans for one IP, newest first, with parsed port lists."""
+    rows = _db_select("""
+        SELECT id, timestamp, open_ports FROM port_scans
+        WHERE target_ip=? ORDER BY id DESC LIMIT ?
+    """, (ip, limit))
+    history = []
+    for r in rows:
+        try:
+            ports = sorted(set(json.loads(r["open_ports"])))
+        except (ValueError, TypeError):
+            ports = []
+        history.append({"id": r["id"], "timestamp": r["timestamp"], "ports": ports})
+    return history
+
 def prune_old_data(hours: int = 24):
     """Bound every growing table so long-running collectors don't fill the disk."""
     def cutoff(h: float) -> str:
         return datetime.fromtimestamp(time.time() - max(1, h) * 3600).isoformat()
     sample_cut, log_cut, alert_cut = cutoff(hours), cutoff(24 * 7), cutoff(24 * 30)
+    unacked_cut = cutoff(24 * 90)
     def work(conn):
         conn.execute("DELETE FROM ping_samples WHERE timestamp<?", (sample_cut,))
         conn.execute("DELETE FROM iface_samples WHERE timestamp<?", (sample_cut,))
         conn.execute("DELETE FROM dns_queries WHERE timestamp<?", (log_cut,))
         conn.execute("DELETE FROM port_scans WHERE timestamp<?", (log_cut,))
+        # Acknowledged alerts age out after 30 days. Unacked ones get a
+        # longer 90-day retention so a genuinely unacknowledged incident is
+        # never silently dropped, but the table still cannot grow forever.
         conn.execute("DELETE FROM alerts WHERE acknowledged=1 AND timestamp<?", (alert_cut,))
+        conn.execute("DELETE FROM alerts WHERE acknowledged=0 AND timestamp<?", (unacked_cut,))
         conn.execute("DELETE FROM device_history WHERE timestamp<?", (alert_cut,))
     _db_tx(work)
 

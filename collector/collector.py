@@ -5,10 +5,12 @@ import os
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
 import re
+import json
 import time
 import signal
 import threading
 import subprocess
+import urllib.request
 from datetime import datetime
 from pathlib import Path
 from concurrent.futures import ThreadPoolExecutor
@@ -37,6 +39,7 @@ INTERNET_TARGET = "1.1.1.1"  # override with LAN_SENTINEL_INTERNET_TARGET
 # Known-bad domains only (add your own). Ad/tracker domains are intentionally not
 # listed: they are noise, not threats, and would raise a "critical" alert per query.
 THREAT_DOMAINS = {"malware-c2.example"}
+WEBHOOK_URL = os.environ.get("LAN_SENTINEL_WEBHOOK_URL", "").strip()
 DNS_QUERY_RE = re.compile(r"query\[(\w+)\]\s+(\S+)\s+from\s+(\S+)")
 # ------------------------
 
@@ -44,8 +47,26 @@ DNS_QUERY_RE = re.compile(r"query\[(\w+)\]\s+(\S+)\s+from\s+(\S+)")
 SUSPICIOUS_PORTS = {23, 3389, 5900}  # telnet, RDP, VNC
 
 
+def notify_webhook(alert: dict) -> None:
+    """POST one alert to LAN_SENTINEL_WEBHOOK_URL. Never blocks the collector."""
+    if not WEBHOOK_URL:
+        return
+    try:
+        req = urllib.request.Request(
+            WEBHOOK_URL,
+            data=json.dumps(alert).encode("utf-8"),
+            headers={"Content-Type": "application/json"},
+            method="POST",
+        )
+        with urllib.request.urlopen(req, timeout=5) as resp:
+            if resp.status >= 400:
+                print(f"[{datetime.now()}] Webhook returned HTTP {resp.status}", flush=True)
+    except Exception as e:
+        print(f"[{datetime.now()}] Webhook failed: {e}", flush=True)
+
+
 def fire_alert(category: str, level: str, message: str, *, ip: str = "", mac: str = "",
-               cooldown: int | None = ALERT_COOLDOWN, dedupe_by: str = "mac") -> None:
+               cooldown: int | None = ALERT_COOLDOWN, dedupe_by: str = "mac") -> int | None:
     """Raise an alert unless the same category fired for this device within `cooldown`.
 
     cooldown=None always fires. dedupe_by picks which device key the guard uses.
@@ -53,15 +74,33 @@ def fire_alert(category: str, level: str, message: str, *, ip: str = "", mac: st
     if cooldown is not None:
         key = {"device_ip": ip} if dedupe_by == "ip" else {"device_mac": mac}
         if alert_recently_fired(category, within_secs=cooldown, **key):
-            return
-    add_alert(Alert(timestamp=now_iso(), level=level, category=category,
+            return None
+    ts = now_iso()
+    alert_id = add_alert(Alert(timestamp=ts, level=level, category=category,
                     message=message, device_ip=ip, device_mac=mac))
+    if WEBHOOK_URL:
+        payload = {
+            "id": alert_id, "timestamp": ts, "level": level,
+            "category": category, "message": message, "device_ip": ip, "device_mac": mac,
+        }
+        threading.Thread(target=notify_webhook, args=(payload,), daemon=True).start()
+    return alert_id
 
 
 def is_threat(domain: str) -> bool:
     """Exact or subdomain match — 'evil.com' must not match 'notevil.com'."""
     domain = domain.lower().rstrip(".")
     return any(domain == t or domain.endswith("." + t) for t in THREAT_DOMAINS)
+
+
+def find_mac_spoofs(devices: list[Device]) -> dict[str, list[str]]:
+    """Return MAC -> IPs for any MAC appearing on more than one address."""
+    mac_ips: dict[str, list[str]] = {}
+    for dev in devices:
+        ips = mac_ips.setdefault(dev.mac, [])
+        if dev.ip not in ips:
+            ips.append(dev.ip)
+    return {mac: ips for mac, ips in mac_ips.items() if len(ips) > 1}
 
 
 class DnsMonitor(threading.Thread):
@@ -246,8 +285,15 @@ class MdnsMonitor(threading.Thread):
         while not self.stop_event.is_set():
             try:
                 services = scan_mdns_services()
-                replace_services(services)
-                set_meta("mdns_last_scan", now_iso())
+                if services is None:
+                    # avahi missing/failed: keep the last good snapshot rather
+                    # than presenting an empty LAN as having no services.
+                    print(f"[{datetime.now()}] mDNS scan failed; keeping previous snapshot", flush=True)
+                    set_meta("mdns_last_scan_error", "scan failed; previous snapshot kept")
+                else:
+                    replace_services(services)
+                    set_meta("mdns_last_scan", now_iso())
+                    set_meta("mdns_last_scan_error", "")
             except Exception as e:
                 print(f"[{datetime.now()}] mDNS monitor error: {e}", flush=True)
             self.stop_event.wait(MDNS_INTERVAL)
@@ -313,16 +359,13 @@ class Collector:
             devices = list(ex.map(enrich, devices))
 
         # True spoofing = one MAC answering at several IPs in the SAME scan
-        mac_ips: dict[str, list[str]] = {}
-        for dev in devices:
-            mac_ips.setdefault(dev.mac, []).append(dev.ip)
+        for mac, ips in find_mac_spoofs(devices).items():
+            sample = next(d for d in devices if d.mac == mac)
+            fire_alert("mac_spoof", "critical",
+                       f"MAC {mac} seen on multiple IPs simultaneously: {', '.join(ips)}",
+                       ip=sample.ip, mac=mac)
 
         for dev in devices:
-            if len(mac_ips[dev.mac]) > 1:
-                fire_alert("mac_spoof", "critical",
-                           f"MAC {dev.mac} seen on multiple IPs simultaneously: {', '.join(mac_ips[dev.mac])}",
-                           ip=dev.ip, mac=dev.mac)
-
             is_new = dev.mac not in self.known_macs
             old_ip = self.known_macs.get(dev.mac)
             self.known_macs[dev.mac] = dev.ip

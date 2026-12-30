@@ -1,9 +1,12 @@
 """Unit + API tests for LAN Sentinel networking features (stdlib unittest)."""
 import json
+import subprocess
 import sys
 import tempfile
+import threading
 import time
 import unittest
+from datetime import datetime, timedelta
 from pathlib import Path
 from unittest.mock import patch
 
@@ -13,6 +16,7 @@ sys.path.insert(0, str(ROOT / "web"))
 
 import netcore
 import nettools
+import collector
 import app as webapp
 
 
@@ -156,6 +160,19 @@ class HealthDbTests(unittest.TestCase):
         netcore.prune_old_data(24)
         self.assertEqual(len(netcore.get_ping_samples("", 60 * 24 * 30)), 1)
 
+    def test_prune_old_unacked_alerts_but_keep_recent(self):
+        old = (datetime.now() - timedelta(days=100)).isoformat()
+        netcore.add_alert(netcore.Alert(timestamp=old, level="warning", category="old",
+                                message="old", device_ip="10.0.0.1",
+                                device_mac="aa:aa:aa:aa:aa:aa"))
+        netcore.add_alert(netcore.Alert(timestamp=datetime.now().isoformat(), level="warning",
+                                category="new", message="new", device_ip="10.0.0.2",
+                                device_mac="bb:bb:bb:bb:bb:bb"))
+        netcore.prune_old_data(24)
+        alerts = netcore.get_recent_alerts(10)
+        self.assertEqual(len(alerts), 1)
+        self.assertEqual(alerts[0].category, "new")
+
 
 class ApiSecurityTests(unittest.TestCase):
     def setUp(self):
@@ -200,12 +217,149 @@ class ApiSecurityTests(unittest.TestCase):
         res = self.client.get("/api/stats", headers={"Host": "attacker.example:5001"})
         self.assertEqual(res.status_code, 403)
 
+    def test_device_port_history_endpoint(self):
+        netcore.upsert_device(netcore.Device(ip="10.0.0.50", mac="aa:bb:cc:dd:ee:ff",
+                                            hostname="", vendor="",
+                                            first_seen="", last_seen=""))
+        netcore.add_port_scan("10.0.0.50", [22, 80])
+        netcore.add_port_scan("10.0.0.50", [22, 443])
+        res = self.client.get("/api/device/aa:bb:cc:dd:ee:ff/ports")
+        self.assertEqual(res.status_code, 200)
+        data = res.get_json()
+        self.assertEqual(data["latest"], [22, 443])
+        self.assertEqual(len(data["scans"]), 2)
+        self.assertEqual(self.client.get("/api/device/de:ad:be:ef:00:01/ports").status_code, 404)
+
+    def test_csv_exports_and_backup(self):
+        netcore.upsert_device(netcore.Device(ip="10.0.0.51", mac="aa:bb:cc:dd:ee:01",
+                                            hostname="printer", vendor="",
+                                            first_seen="", last_seen=""))
+        netcore.add_alert(netcore.Alert(timestamp=datetime.now().isoformat(), level="warning",
+                                category="test", message="hello", device_ip="10.0.0.51"))
+        devices = self.client.get("/api/export/devices.csv")
+        self.assertEqual(devices.status_code, 200)
+        self.assertIn("text/csv", devices.headers["Content-Type"])
+        self.assertIn(b"mac", devices.data)
+        alerts = self.client.get("/api/export/alerts.csv")
+        self.assertEqual(alerts.status_code, 200)
+        self.assertIn(b"hello", alerts.data)
+        backup = self.client.get("/api/backup")
+        self.assertEqual(backup.status_code, 200)
+        self.assertTrue(backup.data.startswith(b"SQLite format 3\x00"))
+
+    def test_healthz_readiness(self):
+        self.assertEqual(self.client.get("/healthz").status_code, 503)
+        netcore.set_meta("collector_heartbeat", datetime.now().isoformat())
+        self.assertEqual(self.client.get("/healthz").status_code, 200)
+        netcore.set_meta("collector_heartbeat",
+                         (datetime.now() - timedelta(seconds=300)).isoformat())
+        self.assertEqual(self.client.get("/healthz").status_code, 503)
+
+    def test_security_headers(self):
+        res = self.client.get("/api/stats")
+        self.assertIn("default-src 'self'", res.headers.get("Content-Security-Policy", ""))
+        self.assertEqual(res.headers.get("X-Frame-Options"), "DENY")
+        self.assertEqual(res.headers.get("X-Content-Type-Options"), "nosniff")
+
+    def test_login_cookie_secure_when_https(self):
+        with patch.object(webapp, "TOKEN", "s3cret"):
+            res = self.client.post("/login", data={"token": "s3cret"},
+                                   headers={"X-Forwarded-Proto": "https"})
+            self.assertEqual(res.status_code, 302)
+            self.assertIn("Secure", res.headers.get("Set-Cookie", ""))
+
+
+class ThreatAndSpoofTests(unittest.TestCase):
+    def test_is_threat_exact_subdomain_and_lookalike(self):
+        self.assertTrue(collector.is_threat("malware-c2.example"))
+        self.assertTrue(collector.is_threat("sub.malware-c2.example"))
+        self.assertTrue(collector.is_threat("MALWARE-C2.EXAMPLE."))
+        self.assertFalse(collector.is_threat("notevil.com"))
+
+    def test_find_mac_spoofs_detects_multi_ip(self):
+        def dev(ip, mac):
+            return collector.Device(ip=ip, mac=mac, hostname="", vendor="",
+                                    first_seen="", last_seen="")
+        devices = [
+            dev("10.0.0.1", "aa:aa:aa:aa:aa:aa"),
+            dev("10.0.0.2", "aa:aa:aa:aa:aa:aa"),
+            dev("10.0.0.3", "bb:bb:bb:bb:bb:bb"),
+        ]
+        self.assertEqual(
+            collector.find_mac_spoofs(devices),
+            {"aa:aa:aa:aa:aa:aa": ["10.0.0.1", "10.0.0.2"]},
+        )
+
+
+class WebhookTests(unittest.TestCase):
+    def test_notify_webhook_posts_json(self):
+        with patch("collector.WEBHOOK_URL", "http://example.test/hook"), \
+                patch("collector.urllib.request.urlopen") as mock_urlopen:
+            mock_urlopen.return_value.__enter__.return_value.status = 200
+            collector.notify_webhook({"id": 1, "category": "test", "message": "hi"})
+            mock_urlopen.assert_called_once()
+            req = mock_urlopen.call_args[0][0]
+            self.assertEqual(req.full_url, "http://example.test/hook")
+            self.assertEqual(json.loads(req.data.decode("utf-8"))["category"], "test")
+
+
+class MdnsFailureTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.patcher = patch.object(netcore, "DB_PATH", Path(self.tmp.name) / "mdns.db")
+        self.patcher.start()
+        netcore.init_db()
+
+    def tearDown(self):
+        self.patcher.stop()
+        self.tmp.cleanup()
+
+    def test_scan_mdns_returns_none_on_missing_binary(self):
+        with patch.object(nettools.subprocess, "run", side_effect=FileNotFoundError):
+            self.assertIsNone(nettools.scan_mdns_services())
+
+    def test_scan_mdns_empty_success_is_empty_list(self):
+        completed = subprocess.CompletedProcess(
+            args=["avahi-browse"], returncode=0, stdout="", stderr=""
+        )
+        with patch.object(nettools.subprocess, "run", return_value=completed):
+            self.assertEqual(nettools.scan_mdns_services(), [])
+
+    def test_mdns_monitor_keeps_snapshot_on_failure(self):
+        netcore.replace_services([{
+            "name": "Printer", "service_type": "_ipp._tcp", "host": "p.local",
+            "ip": "10.0.0.50", "port": 631,
+        }])
+        with patch.object(collector, "scan_mdns_services", return_value=None):
+            t = collector.MdnsMonitor(threading.Event())
+            t.start()
+            t.join(timeout=2)
+            t.stop_event.set()
+            t.join(timeout=1)
+        self.assertEqual(len(netcore.get_services()), 1)
+        self.assertEqual(
+            netcore.get_meta("mdns_last_scan_error"),
+            "scan failed; previous snapshot kept",
+        )
 
 class ResolveTargetTests(unittest.TestCase):
     def test_returns_pinned_ip_and_rejects_leading_dash(self):
         self.assertEqual(nettools.resolve_private_target("192.168.1.5"), ("192.168.1.5", ""))
         self.assertIsNone(nettools.resolve_private_target("-oProxy")[0])
         self.assertIsNone(nettools.resolve_private_target("8.8.8.8")[0])
+
+    def test_public_ipv6_rejected(self):
+        ok, err = nettools.validate_private_target("2606:4700::1111")
+        self.assertFalse(ok)
+        self.assertIn("private", err.lower())
+
+    def test_global_ipv4_mapped_ipv6_rejected(self):
+        ok, _ = nettools.validate_private_target("::ffff:8.8.8.8")
+        self.assertFalse(ok)
+
+    def test_link_local_and_loopback_ipv6_allowed(self):
+        self.assertTrue(nettools.validate_private_target("fe80::1")[0])
+        self.assertTrue(nettools.validate_private_target("::1")[0])
 
 
 if __name__ == "__main__":
