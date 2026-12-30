@@ -219,18 +219,6 @@ Edit `collector/collector.py` → `THREAT_DOMAINS` set (empty of real entries by
 - **New collectors**: Implement in `collector/`, import `netcore` functions
 - **UI panels**: Add sections to `index.html`, wire in `app.js` via SSE or polling
 
-## Reused From Your Toolkit
-
-| Your Project | Reused In LAN Sentinel |
-|--------------|------------------------|
-| `arp_viewer.py` | `scan_arp()` |
-| `lan_scanner.py` | ARP + hostname enrichment |
-| `wifi-sniffer` | Passive monitoring patterns |
-| `hackcheck` | IoC detection approach |
-| `system-dashboard` | SSE + Flask + vanilla JS pattern |
-| `nettop` (C++) | MAC vendor lookup, IP history |
-| `dlna-server` | SSDP/daemon patterns |
-| `band-office` | Flask + SQLite + systemd deploy |
 
 ## License
 
