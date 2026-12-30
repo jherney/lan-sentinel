@@ -7,7 +7,9 @@ Wants=network-online.target
 Type=simple
 User=jherney
 WorkingDirectory=/home/jherney/lan-sentinel
-ExecStart=/home/jherney/lan-sentinel/.venv/bin/gunicorn -w 4 --bind 127.0.0.1:5001 web.app:app
+# SSE: one worker. Multiple workers each keep their own SSE client list, so
+# broadcasts would not reach every browser. Use Redis pub/sub before scaling out.
+ExecStart=/home/jherney/lan-sentinel/.venv/bin/gunicorn -w 1 --bind 127.0.0.1:5001 web.app:app
 Restart=on-failure
 RestartSec=5
 StandardOutput=journal

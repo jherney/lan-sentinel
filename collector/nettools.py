@@ -46,7 +46,13 @@ def resolve_private_target(target: str) -> tuple[Optional[str], str]:
         if not ips:
             return None, "Could not resolve target"
     for ip in ips:
-        if not (ip.is_private or ip.is_loopback or ip.is_link_local or ip.version == 6):
+        if ip.version == 6:
+            # IPv6: only loopback, link-local and ULA. This also rejects
+            # IPv4-mapped global addresses such as ::ffff:8.8.8.8.
+            allowed = ip.is_loopback or ip.is_link_local or ip.is_private
+        else:
+            allowed = ip.is_private or ip.is_loopback or ip.is_link_local
+        if not allowed:
             return None, "Only private/LAN targets are allowed"
     return str(ips[0]), ""
 
@@ -166,14 +172,22 @@ def parse_mdns_services(output: str) -> list[dict]:
     return services
 
 
-def scan_mdns_services(timeout: int = 15) -> list[dict]:
+def scan_mdns_services(timeout: int = 15) -> list[dict] | None:
+    """Return the service snapshot, or None if the scan could not run.
+
+    None is distinct from an empty list: an empty list means "avahi worked and
+    found no services", while None means "avahi missing/failed" so the caller
+    can keep the last good snapshot instead of wiping it.
+    """
     try:
         proc = subprocess.run(
             ["avahi-browse", "-artp"], capture_output=True, text=True, timeout=timeout
         )
-        return parse_mdns_services(proc.stdout)
     except (FileNotFoundError, subprocess.TimeoutExpired):
-        return []
+        return None
+    if proc.returncode != 0:
+        return None
+    return parse_mdns_services(proc.stdout)
 
 
 def diff_ports(previous: set[int], current: set[int]) -> tuple[set[int], set[int]]:

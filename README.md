@@ -38,13 +38,19 @@ lan-sentinel/
 | **Live traffic** | RX/TX bits-per-second per physical interface from `/proc/net/dev`, sampled every 5s, 10-minute rolling chart |
 | **Wake-on-LAN** | One-click magic-packet broadcast to a known device (UDP 9, 10s cooldown; needs NIC/BIOS WoL support) |
 | **Network tools** | Ping, traceroute, TCP connect, DNS lookup from the dashboard — private/LAN targets only (SSRF guard), 2 concurrent probes max |
-| **mDNS services** | `avahi-browse` snapshot every 5 min — DNS-SD name/type/host/port, virtual interfaces filtered |
+| **mDNS services** | `avahi-browse` snapshot every 5 min — DNS-SD name/type/host/port, virtual interfaces filtered; a failed scan keeps the last good snapshot |
+| **Port history** | Last open ports and the last 50 scans per device in the details modal |
+| **Alerts out-of-band** | Optional JSON webhook (`LAN_SENTINEL_WEBHOOK_URL`) on every new alert |
+| **Export/backup** | CSV exports for devices/alerts and a consistent SQLite snapshot endpoint |
 
 Alerts are deduplicated per device/category (5 min cooldown, 1 h for ports). Collector state is
 seeded from the DB on startup, so restarts never re-alert known devices. Stale port baselines
 (>15 min old, e.g. after a daemon restart) are skipped so they cannot produce false changes.
 Docker/VM bridge interfaces and duplicate multi-NIC ARP entries are filtered out.
-Ping/interface samples are pruned after 24h; DNS queries and port scans after 7 days; acknowledged alerts after 30 days.
+Ping/interface samples are pruned after 24h; DNS queries and port scans after 7 days;
+acknowledged alerts after 30 days; unacked alerts after 90 days.
+Target validation accepts private/loopback IPv4 and IPv6 (loopback, link-local, ULA) only —
+global IPv6 addresses are rejected.
 
 ## Quick Start (Development)
 
@@ -123,7 +129,7 @@ Group=jherney
 WorkingDirectory=/home/jherney/lan-sentinel
 Environment=LAN_SENTINEL_TOKEN=abc12def34567890abcdef1234567890abcdef12
 Environment=LAN_SENTINEL_HOST=0.0.0.0
-ExecStart=/home/jherney/lan-sentinel/.venv/bin/gunicorn -w 4 --bind 0.0.0.0:5001 --access-logfile /home/jherney/lan-sentinel/data/web.log web.app:app
+ExecStart=/home/jherney/lan-sentinel/.venv/bin/gunicorn -w 1 --bind 0.0.0.0:5001 --access-logfile /home/jherney/lan-sentinel/data/web.log web.app:app
 Restart=on-failure
 RestartSec=5
 StandardOutput=journal
@@ -157,7 +163,7 @@ $ pip install gunicorn
 
 # Production bind example
 LAN_SENTINEL_HOST=0.0.0.0 LAN_SENTINEL_TOKEN=abc12def34567890abcdef1234567890abcdef12 \
-    gunicorn -w 4 --bind 0.0.0.0:5001 --access-logfile /home/jherney/lan-sentinel/data/web.log \
+    gunicorn -w 1 --bind 0.0.0.0:5001 --access-logfile /home/jherney/lan-sentinel/data/web.log \
              web.app:app
 ```
 
@@ -190,9 +196,33 @@ The app refuses to bind a non-local address without a token. Cross-origin POSTs 
 | GET | `/api/alerts` | Alerts (supports `?unacked=true`) |
 | GET | `/api/dns` | Recent DNS queries |
 | GET | `/api/device/<mac>/history` | IP history for device |
+| GET | `/api/device/<mac>/ports` | Latest open ports + recent port scans for device |
+| GET | `/api/export/devices.csv` | CSV export of devices |
+| GET | `/api/export/alerts.csv` | CSV export of alerts |
+| GET | `/api/backup` | SQLite snapshot download |
+| GET | `/healthz` | Readiness: DB reachable and collector heartbeat fresh (503 when stale) |
 | POST | `/api/alert/<id>/ack` | Acknowledge alert |
 | POST | `/api/device/<mac>/trust` | Set trust (`{"trusted": true}`) |
 | GET | `/events` | SSE stream (stats, devices, alerts, trust changes) |
+
+## Webhook and TLS
+
+Set `LAN_SENTINEL_WEBHOOK_URL` to a JSON endpoint to receive every new alert:
+
+```bash
+export LAN_SENTINEL_WEBHOOK_URL="https://ntfy.sh/your-topic"
+```
+
+Payload is a JSON object with `id`, `timestamp`, `level`, `category`, `message`,
+`device_ip`, and `device_mac`. Delivery is asynchronous and never blocks the collector;
+failures are logged.
+
+For LAN exposure, terminate TLS in front of the dashboard (Caddy/nginx) and set
+`LAN_SENTINEL_HOST=0.0.0.0` plus `LAN_SENTINEL_TOKEN`. The session cookie gets `Secure`
+and responses get HSTS when `X-Forwarded-Proto: https` is present. Security headers
+(CSP, nosniff, frame denial) are set on every response. SSE requires a single gunicorn
+worker (`-w 1`) because each process keeps its own SSE client list; use Redis pub/sub
+before scaling to multiple workers.
 
 ## Database Schema
 

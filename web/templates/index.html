@@ -45,7 +45,7 @@
         <section class="panel devices-panel">
             <div class="panel-header">
                 <h2>Devices</h2>
-                <input type="text" id="device-filter" placeholder="Filter devices..." class="filter-input">
+                <input type="text" id="device-filter" placeholder="Filter devices..." class="filter-input" aria-label="Filter devices">
             </div>
             <div class="table-wrapper">
                 <table id="devices-table">
@@ -130,7 +130,7 @@
             <div class="modal-content">
                 <header class="modal-header">
                     <h3 id="modal-title">Device Details</h3>
-                    <button class="close-btn" onclick="closeModal()">×</button>
+                    <button class="close-btn" id="close-modal" aria-label="Close device details">×</button>
                 </header>
                 <div class="modal-body">
                     <div class="detail-grid" id="device-detail"></div>
@@ -139,6 +139,7 @@
                         <thead><tr><th>IP</th><th>Timestamp</th></tr></thead>
                         <tbody id="history-tbody"></tbody>
                     </table>
+                    <div id="ports-section"></div>
                 </div>
             </div>
         </dialog>
