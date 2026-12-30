@@ -31,7 +31,7 @@ ALERT_COOLDOWN = 300        # dedup window for repeat alerts (seconds)
 PING_INTERVAL = 30          # gateway + internet RTT samples
 BANDWIDTH_INTERVAL = 5      # interface counter samples
 REACH_INTERVAL = 60         # per-device ICMP reachability
-MDNS_INTERVAL = 300         # mDNS service discovery
+MDNS_INTERVAL = int(os.environ.get("LAN_SENTINEL_MDNS_INTERVAL", "300"))  # seconds; LAN_SENTINEL_MDNS_INTERVAL overrides
 DOWN_THRESHOLD = 3          # consecutive failed pings before "device down"
 INTERNET_TARGET = "1.1.1.1"  # override with LAN_SENTINEL_INTERNET_TARGET
 # Known-bad domains only (add your own). Ad/tracker domains are intentionally not
@@ -128,13 +128,14 @@ class DnsMonitor(threading.Thread):
 
     def _tail_journal(self):
         """Follow the systemd journal for dnsmasq query lines (new entries only)."""
-        try:
+        import shutil
+        if shutil.which("journalctl"):
             proc = subprocess.Popen(
                 ["journalctl", "-f", "-n", "0", "--no-pager", "-o", "cat"],
                 stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True
             )
-        except FileNotFoundError:
-            set_meta("dns_source", "none (no dnsmasq log, no journalctl)")
+        else:
+            set_meta("dns_source", "none (no journalctl available)")
             self.source = "none"
             self.stop_event.wait(30)
             return
@@ -259,6 +260,7 @@ class Collector:
         self.known_hostnames: dict[str, str] = {}  # ip -> hostname
         self.last_port_scan = 0.0
         self._scan_lock = threading.Lock()
+        self.threads: list[threading.Thread] = []
 
     def start(self):
         init_db()
@@ -269,13 +271,17 @@ class Collector:
                 self.known_hostnames[dev.ip] = dev.hostname
         print(f"[{datetime.now()}] LAN Sentinel collector started. DB: {DB_PATH} "
               f"({len(self.known_macs)} known devices)", flush=True)
-        DnsMonitor(self.stop_event).start()
-        for monitor in (PingMonitor, BandwidthMonitor, ReachabilityMonitor, MdnsMonitor):
-            monitor(self.stop_event).start()
+        for cls in (DnsMonitor, PingMonitor, BandwidthMonitor, ReachabilityMonitor, MdnsMonitor):
+            t = cls(self.stop_event)
+            t.start()
+            self.threads.append(t)
         self._main_loop()
 
     def stop(self):
         self.stop_event.set()
+        # Give daemon threads a moment to finish in-flight work before exit.
+        for t in self.threads:
+            t.join(timeout=2)
 
     def _main_loop(self):
         while not self.stop_event.is_set():

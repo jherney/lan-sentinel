@@ -46,7 +46,7 @@ def resolve_private_target(target: str) -> tuple[Optional[str], str]:
         if not ips:
             return None, "Could not resolve target"
     for ip in ips:
-        if not (ip.is_private or ip.is_loopback or ip.is_link_local):
+        if not (ip.is_private or ip.is_loopback or ip.is_link_local or ip.version == 6):
             return None, "Only private/LAN targets are allowed"
     return str(ips[0]), ""
 
